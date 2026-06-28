@@ -1,21 +1,52 @@
+# Python/runtime
 .venv/
+venv/
+env/
 .uv-cache/
 __pycache__/
 *.py[cod]
+*$py.class
 
+# Tool/test caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Training outputs and local data
 artifacts/
 cache/
+**/cache/
 .condor_data/
 training_data/
 wandb/
+runs/
+outputs/
+results/
 
+# Model checkpoints and generated arrays/datasets
 *.pt
 *.pth
 *.ckpt
 *.bin
 *.h5
+*.hdf5
+*.npy
+*.npz
+*.pkl
 *.zst
 
+# Logs and batch-system output
+*.log
 *.out
 *.err
-*.log
+docker_stderror
+
+# Local/editor/OS noise
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
