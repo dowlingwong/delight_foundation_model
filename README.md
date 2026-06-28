@@ -3,19 +3,107 @@
 This directory contains the files needed to train the DELight transformer
 reconstruction model. It intentionally does not include the large training data.
 
+## Repository Status
+
+The active project root is this directory. The current Python package is:
+
+```text
+reconstruction_model/
+```
+
+Use that package for training, inference, checkpoint loading, and model
+selection. The legacy/model-catalog architectures have been merged into:
+
+```text
+reconstruction_model/models/
+```
+
+The directories under `src/` are reference material and old helper scripts, not
+the active import path. In particular:
+
+- `reconstruction_model/` is the active training package.
+- `reconstruction_model/models/` is the active architecture catalog.
+- `reconstruction_model/legacy/` preserves useful old evaluation,
+  visualisation, normalization, and XGBoost scripts that still need adaptation
+  before they are treated as production code.
+- `src/finetuning_references/` keeps a small selected set of Transformer
+  training/fine-tuning notebooks moved from the old Bilibili reference tree.
+- `src/reconstruction_model/`, `src/reconstruction_models/`, and
+  `modern_genai_bilibili-main/` have been removed after their useful content was
+  migrated.
+- Generated outputs such as `artifacts/`, `cache/`, `results/`, logs, and local
+  checkpoints should stay out of Git unless a small file is intentionally kept
+  as documentation.
+
+### Cleanup And Merge Map
+
+Recommended source of truth:
+
+```text
+reconstruction_model/          active package
+reconstruction_model/models/   active model variants
+reconstruction_model/legacy/   old utilities kept for migration/reference
+scripts/                       active local/Condor helpers
+notebooks/                     small smoke/inference notebooks
+containers/                    runtime image definition
+submit_ref/                    HTCondor reference templates
+src/finetuning_references/     selected external Transformer-training notes
+```
+
+Content already migrated from the old source copies:
+
+- Old model variants and geometry caches now live in
+  `reconstruction_model/models/`.
+- Old evaluation, visualization, normalization, and XGBoost utilities now live
+  in `reconstruction_model/legacy/`.
+- Selected Transformer fine-tuning/training reference notebooks now live in
+  `src/finetuning_references/`.
+
+Content still worth reviewing:
+
+- `src/scripts/`: review `TraceSimulator.py`, `make_traces.py`, and related old
+  trace-generation helpers before deciding whether to migrate or archive them.
+- `src/results/`: keep only summarized metrics in documentation or a small
+  curated `reports/` file; do not keep raw generated result dumps by default.
+- `submit_ref/`: keep if these templates still document working Condor
+  patterns; otherwise merge the useful comments into `scripts/`.
+- `src/cache/`, `src/results/`, `src/log.txt`, `src/out.txt`, `src/err.txt`,
+  and `src/docker_stderror`, because they are generated/local outputs.
+- Generated Condor logs under `scripts/train_*/*.log`, `*.out`, and `*.err`.
+
+### Naming Note
+
+Use one public package name:
+
+```text
+reconstruction_model
+```
+
+Keep model variants under:
+
+```text
+reconstruction_model/models/
+```
+
+The old plural package name `reconstruction_models` has been retired.
+
 ## What Is Included
 
 - `reconstruction_model/train.py`: main training entry point.
 - `reconstruction_model/model.py`: transformer model definition.
 - `reconstruction_model/dataset.py`: data discovery, loading, train/validation split, and dataloaders.
+- `reconstruction_model/models/`: selectable architecture catalog, including
+  the pairwise-channel-masking model used by current full-run scripts.
 - `reconstruction_model/muon.py`: custom Muon optimiser.
 - `reconstruction_model/schedulers.py`: cosine learning-rate schedule with optional warmup.
 - `reconstruction_model/checkpoints.py`: checkpoint save/load helpers.
 - `reconstruction_model/utils.py`: utility functions.
 - `pyproject.toml` and `uv.lock`: Python dependency definition and lock file.
 - `run.sh`: batch-job runtime script used by Condor.
-- `submit.jdl`: HTCondor submission file.
-- `scripts/setup.sh`: older cluster setup helper.
+- `scripts/`: smoke tests, data preparation, local training, and HTCondor
+  submission helpers.
+- `containers/Dockerfile`: container image definition for remote/runtime use.
+- `notebooks/`: small smoke/inference notebooks.
 
 The placeholder `main.py`, old logs, temporary `uv-*` lock files, and training
 data are not required for training. Old logs, temporary lock files, and

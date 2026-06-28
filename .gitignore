@@ -41,6 +41,15 @@ results/
 *.out
 *.err
 docker_stderror
+src/log.txt
+src/out.txt
+src/err.txt
+src/docker_stderror
+src/cache/
+src/results/
+scripts/train_*/*.log
+scripts/train_*/*.out
+scripts/train_*/*.err
 
 # Local/editor/OS noise
 .env
