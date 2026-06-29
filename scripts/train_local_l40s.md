@@ -23,6 +23,14 @@ Train the full locally mounted dataset:
 ./scripts/train_local_l40s.sh full
 ```
 
+Train the full locally mounted dataset with the heavier triangular-pairwise
+variant:
+
+```bash
+./scripts/train_triangular_local_l40s.sh full-pilot
+./scripts/train_triangular_local_l40s.sh full
+```
+
 `full-pilot` runs one conservative epoch first. Use it to verify GPU memory,
 dataset throughput, representative validation metrics, and checkpoint output
 before starting the default 20-epoch `full` profile. The full profile starts

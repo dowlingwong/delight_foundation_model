@@ -18,6 +18,7 @@ from typing import Any
 
 import wandb
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 import numpy as np
 
@@ -165,6 +166,33 @@ def _get_env_int_tuple(name: str):
 def _get_env_optional_int(name: str):
     value = os.environ.get(name)
     return None if value is None or value == "" else int(value)
+
+
+def ddp_enabled() -> bool:
+    return int(os.environ.get("WORLD_SIZE", "1")) > 1
+
+
+def ddp_local_rank() -> int:
+    return int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
+
+
+def ddp_world_size() -> int:
+    return int(os.environ.get("WORLD_SIZE", "1"))
+
+
+def init_ddp() -> tuple[bool, int]:
+    world_size = ddp_world_size()
+    if world_size <= 1:
+        return False, 0
+    local_rank = ddp_local_rank()
+    if local_rank >= torch.cuda.device_count():
+        raise RuntimeError(
+            f"Local rank {local_rank} is out of bounds for visible CUDA devices "
+            f"({torch.cuda.device_count()})"
+        )
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group(backend="nccl", init_method="env://")
+    return True, local_rank
 
 
 def build_training_config_from_env() -> TrainingConfig:
@@ -536,12 +564,19 @@ def train(
 ):
     if checkpoint_model is None:
         checkpoint_model = model
-    grad_accum_steps = config.total_batch_size // config.device_batch_size
-    if config.total_batch_size % config.device_batch_size:
-        raise ValueError("total_batch_size must be divisible by device_batch_size")
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    if config.total_batch_size % (config.device_batch_size * world_size):
+        raise ValueError(
+            "RECONSTRUCTION_TOTAL_BATCH_SIZE must be divisible by "
+            "RECONSTRUCTION_DEVICE_BATCH_SIZE * world_size"
+        )
+    grad_accum_steps = config.total_batch_size // (
+        config.device_batch_size * world_size
+    )
     steps_per_epoch = math.ceil(len(train_dataloader) / grad_accum_steps)
 
-    if config.wandb_run:
+    is_rank_zero = not dist.is_initialized() or dist.get_rank() == 0
+    if config.wandb_run and is_rank_zero:
         wandb.init(
             project=config.wandb_project_name,
             name=config.wandb_run_name,
@@ -564,6 +599,14 @@ def train(
     completed_step = start_step
     overflow_attempts = 0
     while completed_step < config.num_steps:
+        if dist.is_initialized() and hasattr(train_dataloader, "sampler"):
+            try:
+                train_dataloader.sampler.set_epoch(
+                    completed_step // steps_per_epoch
+                )
+            except Exception:
+                pass
+        step_start_time = time.perf_counter()
         step_start_time = time.perf_counter()
         train_sums = {
             "loss": 0.0,
@@ -693,99 +736,109 @@ def train(
         epoch = completed_step / steps_per_epoch
         final_step = completed_step == config.num_steps
         if final_step or completed_step % config.eval_step_period == 0:
-            val_metrics = eval_model(
-                model,
-                val_batches,
-                device,
-                config,
-                amp_dtype,
-            )
+            val_metrics = {}
+            if is_rank_zero:
+                val_metrics = eval_model(
+                    model,
+                    val_batches,
+                    device,
+                    config,
+                    amp_dtype,
+                )
             val_class_text = (
                 f" Val class accuracy: {val_metrics['val_class_accuracy']:.4f} |"
                 if "val_class_accuracy" in val_metrics
                 else ""
             )
-            logger.info(
-                f"Step: {completed_step:d} |"
-                f" Epoch: {epoch:.3f} |"
-                f" Training loss: {train_total_loss:.4f} |"
-                f" Train spatial RMSE: {train_spatial_rmse:.4f} |"
-                f" Train energy RMSE: {train_energy_rmse:.4f} |"
-                f" Validation loss: {val_metrics['val_loss']:.4f} |"
-                f" Val spatial RMSE: {val_metrics['val_spatial_rmse']:.4f} |"
-                f" Val energy RMSE: {val_metrics['val_energy_rmse']:.4f} |"
-                f"{val_class_text}"
-                f" Grad norm: {grad_norm_cpu:.4f} |"
-                f" Step duration: {step_duration:.2f} s"
-            )
-            if config.wandb_run:
-                log_payload = {
-                    "step": completed_step,
-                    "epoch": epoch,
-                    "train_loss": train_total_loss,
-                    "train_spatial_rmse": train_spatial_rmse,
-                    "train_energy_rmse": train_energy_rmse,
-                    "grad_norm": grad_norm_cpu,
-                    "step_duration": step_duration,
-                    "total_training_time": total_training_time,
-                    "amp_scale": scale_after_step,
-                    "amp_step_skipped": int(not optimizer_step_succeeded),
-                    **val_metrics,
-                }
-                if train_class_loss_value is not None:
-                    log_payload["train_class_loss"] = train_class_loss_value
-                if train_class_accuracy_value is not None:
-                    log_payload["train_class_accuracy"] = train_class_accuracy_value
-                wandb.log(log_payload)
+            if is_rank_zero:
+                logger.info(
+                    f"Step: {completed_step:d} |"
+                    f" Epoch: {epoch:.3f} |"
+                    f" Training loss: {train_total_loss:.4f} |"
+                    f" Train spatial RMSE: {train_spatial_rmse:.4f} |"
+                    f" Train energy RMSE: {train_energy_rmse:.4f} |"
+                    f" Validation loss: {val_metrics['val_loss']:.4f} |"
+                    f" Val spatial RMSE: {val_metrics['val_spatial_rmse']:.4f} |"
+                    f" Val energy RMSE: {val_metrics['val_energy_rmse']:.4f} |"
+                    f"{val_class_text}"
+                    f" Grad norm: {grad_norm_cpu:.4f} |"
+                    f" Step duration: {step_duration:.2f} s"
+                )
+                if config.wandb_run:
+                    log_payload = {
+                        "step": completed_step,
+                        "epoch": epoch,
+                        "train_loss": train_total_loss,
+                        "train_spatial_rmse": train_spatial_rmse,
+                        "train_energy_rmse": train_energy_rmse,
+                        "grad_norm": grad_norm_cpu,
+                        "step_duration": step_duration,
+                        "total_training_time": total_training_time,
+                        "amp_scale": scale_after_step,
+                        "amp_step_skipped": int(not optimizer_step_succeeded),
+                        **val_metrics,
+                    }
+                    if train_class_loss_value is not None:
+                        log_payload["train_class_loss"] = train_class_loss_value
+                    if train_class_accuracy_value is not None:
+                        log_payload["train_class_accuracy"] = train_class_accuracy_value
+                    wandb.log(log_payload)
         else:
-            logger.info(
-                f"Step: {completed_step:d} |"
-                f" Epoch: {epoch:.3f} |"
-                f" Training loss: {train_total_loss:.4f} |"
-                f" Train spatial RMSE: {train_spatial_rmse:.4f} |"
-                f" Train energy RMSE: {train_energy_rmse:.4f} |"
-                f" Grad norm: {grad_norm_cpu:.4f} |"
-                f" Step duration: {step_duration:.2f} s"
-            )
+            if is_rank_zero:
+                logger.info(
+                    f"Step: {completed_step:d} |"
+                    f" Epoch: {epoch:.3f} |"
+                    f" Training loss: {train_total_loss:.4f} |"
+                    f" Train spatial RMSE: {train_spatial_rmse:.4f} |"
+                    f" Train energy RMSE: {train_energy_rmse:.4f} |"
+                    f" Grad norm: {grad_norm_cpu:.4f} |"
+                    f" Step duration: {step_duration:.2f} s"
+                )
         if final_step or completed_step % config.save_checkpoint_period == 0:
-            model_path, resume_path = save_checkpoint(
-                config.checkpoint_dir,
-                model_state_dict=checkpoint_model.state_dict(),
-                adamw_state_dict=adamw_optimiser.state_dict(),
-                muon_state_dict=(
-                    muon_optimiser.state_dict() if muon_optimiser is not None else None
-                ),
-                adamw_scheduler_state_dict=adamw_scheduler.state_dict(),
-                muon_scheduler_state_dict=(
-                    muon_scheduler.state_dict() if muon_scheduler is not None else None
-                ),
-                scaler_state_dict=scaler.state_dict(),
-                step=completed_step,
-                epoch=epoch,
-                model_variant=config.model_variant,
-                model_config=_json_ready(asdict(model_config)),
-                training_config=_json_ready(asdict(config)),
-                data_config=_json_ready(asdict(data_config)),
-                remote_directory=config.remote_checkpoint_dir,
-            )
-            if config.wandb_run and config.wandb_checkpoint_artifacts:
-                publish_wandb_checkpoint_artifact(
-                    model_path,
-                    resume_path,
-                    checkpoint_dir=config.checkpoint_dir,
-                    run_name=config.wandb_run_name,
+            if is_rank_zero:
+                model_path, resume_path = save_checkpoint(
+                    config.checkpoint_dir,
+                    model_state_dict=checkpoint_model.state_dict(),
+                    adamw_state_dict=adamw_optimiser.state_dict(),
+                    muon_state_dict=(
+                        muon_optimiser.state_dict() if muon_optimiser is not None else None
+                    ),
+                    adamw_scheduler_state_dict=adamw_scheduler.state_dict(),
+                    muon_scheduler_state_dict=(
+                        muon_scheduler.state_dict() if muon_scheduler is not None else None
+                    ),
+                    scaler_state_dict=scaler.state_dict(),
                     step=completed_step,
                     epoch=epoch,
+                    model_variant=config.model_variant,
+                    model_config=_json_ready(asdict(model_config)),
+                    training_config=_json_ready(asdict(config)),
+                    data_config=_json_ready(asdict(data_config)),
+                    remote_directory=config.remote_checkpoint_dir,
                 )
+                if config.wandb_run and config.wandb_checkpoint_artifacts:
+                    publish_wandb_checkpoint_artifact(
+                        model_path,
+                        resume_path,
+                        checkpoint_dir=config.checkpoint_dir,
+                        run_name=config.wandb_run_name,
+                        step=completed_step,
+                        epoch=epoch,
+                    )
+            if dist.is_initialized():
+                dist.barrier()
     if config.wandb_run:
         wandb.finish()
     logger.info("Training finished!")
 
 
 def main():
+    use_ddp, local_rank = init_ddp()
     assert torch.cuda.is_available(), "No CUDA device detected!"
-    device = torch.device("cuda")
+    device = torch.device("cuda", local_rank) if use_ddp else torch.device("cuda")
     training_config = build_training_config_from_env()
+    if use_ddp and dist.get_rank() != 0:
+        training_config.wandb_run = False
     set_seed(training_config.seed)
     torch.set_float32_matmul_precision("high")
     amp_dtype, scaler = resolve_amp(device, training_config.amp_dtype)
@@ -814,6 +867,7 @@ def main():
         data_config,
         batch_size=training_config.device_batch_size,
         num_workers=training_config.num_workers,
+        distributed=dist.is_initialized(),
     )
     grad_accum_steps = (
         training_config.total_batch_size // training_config.device_batch_size
@@ -864,14 +918,17 @@ def main():
     logger.info("Training config: %s", asdict(training_config))
     logger.info("Model config: %s", asdict(model_config))
     logger.info("Data config: %s", asdict(data_config))
-    save_resolved_config(
-        training_config.checkpoint_dir,
-        model_variant,
-        model_config,
-        training_config,
-        data_config,
-        num_trainable_params,
-    )
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        save_resolved_config(
+            training_config.checkpoint_dir,
+            model_variant,
+            model_config,
+            training_config,
+            data_config,
+            num_trainable_params,
+        )
+    if dist.is_initialized():
+        dist.barrier()
 
     start_step = 0
     if training_config.resume_checkpoint:
@@ -899,7 +956,13 @@ def main():
 
     # Compile only after optimizers and resume state are attached to the base model.
     model = base_model
-    if os.environ.get("RECONSTRUCTION_DISABLE_TORCH_COMPILE") != "1":
+    if dist.is_initialized():
+        model = torch.nn.parallel.DistributedDataParallel(
+            model,
+            device_ids=[device.index],
+            output_device=device.index,
+        )
+    elif os.environ.get("RECONSTRUCTION_DISABLE_TORCH_COMPILE") != "1":
         model = torch.compile(base_model)
 
     train(

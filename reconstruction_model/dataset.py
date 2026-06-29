@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, DistributedSampler
 import numpy as np
 import h5py
 import zstandard as zstd
@@ -1152,6 +1152,7 @@ def create_dataloaders(
     data_config: DataConfig,
     batch_size: int = 32,
     num_workers: int = 4,
+    distributed: bool = False,
 ) -> Dict[str, DataLoader]:
     """Create dataloaders with proper train/val/test structure"""
 
@@ -1169,7 +1170,13 @@ def create_dataloaders(
         # Full-dataset validation evaluates only a bounded number of batches.
         # Shuffle validation too so those batches represent all energy/recoil
         # groups rather than always starting from the first sorted group.
-        shuffle = split in {"train", "val"}
+        if split == "train" and distributed:
+            sampler = DistributedSampler(dataset, shuffle=True, seed=0)
+            shuffle = False
+        else:
+            sampler = None
+            shuffle = split in {"train", "val"}
+
         generator = torch.Generator()
         generator.manual_seed(0 if split == "train" else 1)
 
@@ -1177,6 +1184,7 @@ def create_dataloaders(
             dataset,
             batch_size=batch_size,
             shuffle=shuffle,
+            sampler=sampler,
             generator=generator,
             num_workers=num_workers,
             pin_memory=pin_memory,
